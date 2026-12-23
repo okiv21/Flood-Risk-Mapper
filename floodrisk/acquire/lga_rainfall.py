@@ -15,6 +15,58 @@ from floodrisk.features.rainfall import (
     nonnegative,
 )
 
+# Open-Meteo's free tier counts every location in a multi-point request as a
+# call (more for >2 weeks of data) and allows 600 calls per minute per IP.
+# Firing all 78 batches back to back exceeds that, and shared GitHub runner
+# IPs leave even less headroom, so requests are spaced out.
+REQUEST_INTERVAL_SECONDS = 3.0
+MAX_ATTEMPTS = 6
+RATE_LIMIT_WAIT_SECONDS = 65
+MAX_WAIT_SECONDS = 180
+_last_request = [None]
+
+
+def _retry_wait(response, attempt):
+    """Seconds to wait before retrying, or None if the error is permanent."""
+    code = response.status_code if response is not None else None
+    if code == 429:
+        header = response.headers.get("Retry-After", "")
+        if header.isdigit():
+            return min(int(header) + 1, MAX_WAIT_SECONDS)
+        return min(RATE_LIMIT_WAIT_SECONDS * (attempt + 1), MAX_WAIT_SECONDS)
+    if code is None or code >= 500:
+        return min(5 * 2**attempt, MAX_WAIT_SECONDS)
+    return None
+
+
+def _get(endpoint, params):
+    """GET with pacing between calls and patient retries on rate limits."""
+    for attempt in range(MAX_ATTEMPTS):
+        if _last_request[0] is not None:
+            gap = time.monotonic() - _last_request[0]
+            if gap < REQUEST_INTERVAL_SECONDS:
+                time.sleep(REQUEST_INTERVAL_SECONDS - gap)
+        _last_request[0] = time.monotonic()
+        try:
+            response = requests.get(endpoint, params=params, timeout=(15, 60))
+            response.raise_for_status()
+            return response
+        except requests.RequestException as exc:
+            wait = _retry_wait(exc.response, attempt)
+            if wait is None or attempt == MAX_ATTEMPTS - 1:
+                raise
+            reason = (
+                exc.response.status_code
+                if exc.response is not None
+                else type(exc).__name__
+            )
+            print(
+                f"Open-Meteo request failed ({reason}); "
+                f"retry {attempt + 1}/{MAX_ATTEMPTS - 1} in {wait}s",
+                flush=True,
+            )
+            time.sleep(wait)
+
 
 def fetch(registry, output):
     with registry.open() as f:
@@ -51,24 +103,7 @@ def fetch(registry, output):
                 items = cached["items"]
                 received = datetime.fromisoformat(cached["retrieved_utc"])
             else:
-                for attempt in range(4):
-                    try:
-                        response = requests.get(
-                            endpoint, params=params, timeout=(15, 60)
-                        )
-                        response.raise_for_status()
-                        break
-                    except requests.RequestException as exc:
-                        code = (
-                            exc.response.status_code
-                            if exc.response is not None
-                            else None
-                        )
-                        if attempt == 3 or (
-                            code is not None and code != 429 and code < 500
-                        ):
-                            raise
-                        time.sleep(60 if code == 429 else 2**attempt)
+                response = _get(endpoint, params)
                 received = datetime.now(timezone.utc)
                 items = response.json()
                 if len(items) != len(batch):

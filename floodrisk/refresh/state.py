@@ -7,7 +7,7 @@ from pathlib import Path
 import os
 import tempfile
 
-MAX_AGE_HOURS = {"forecast": 9, "recent_rain": 36, "satellite": 36, "sources": 24 * 40}
+MAX_AGE_HOURS = {"forecast": 15, "recent_rain": 36, "satellite": 36, "sources": 24 * 40}
 
 
 def utc(value):
